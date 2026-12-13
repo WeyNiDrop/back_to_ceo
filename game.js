@@ -6,7 +6,7 @@ import {
 
 const rules = createGameRules({ translate, formatCash });
 let currentRun = null;
-let startingChallenge;
+let startingChallenge = false;
 
 /**
  * Back To CEO 重回巅峰之路
@@ -134,42 +134,19 @@ function startStage(stageNum, keepResources = false, random) {
   renderAll();
 }
 
-// The isolated proof page supplies this session after its wallet opens a game.
-export function startProofChallenge(seed, proof) {
-  if (startingChallenge) return false;
-  currentRun?.proof?.cancel();
-  currentRun = { token: null, actions: [], proof };
-  document.getElementById('modal-end').style.display = 'none';
-  document.getElementById('challenge-start-status').hidden = true;
-  document.getElementById('btn-ai-config').disabled = true;
-  startStage(1, false, seededRandom(seed));
-  startRunTimer();
-  return true;
-}
-
-export function cancelChallengeStart() {
-  startingChallenge?.abort();
-  startingChallenge = undefined;
-}
-
-export async function initGame() {
+async function initGame() {
   if (startingChallenge) return;
-  const request = new AbortController();
-  startingChallenge = request;
-  currentRun?.proof?.cancel();
+  startingChallenge = true;
   currentRun = null;
-  document.getElementById('btn-ai-config').disabled = false;
   const status = document.getElementById('challenge-start-status');
   status.textContent = translate("正在连接计时服务…");
   status.hidden = false;
   startStage(1, false);
 
   try {
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(12000)]);
-    const response = await leaderboardRequest({ type: 'start', enemyCardRulesVersion: ENEMY_CARD_RULES_VERSION }, signal);
+    const response = await leaderboardRequest({ type: 'start', enemyCardRulesVersion: ENEMY_CARD_RULES_VERSION });
     if (!response.ok) throw new Error('Challenge timing unavailable');
     const { token, seed } = await response.json();
-    if (request.signal.aborted) return;
     if (typeof token !== 'string' || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) {
       throw new Error('Invalid challenge');
     }
@@ -178,7 +155,6 @@ export async function initGame() {
     startRunTimer();
     status.hidden = true;
   } catch {
-    if (request.signal.aborted) return;
     if (['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)) {
       currentRun = { token: null, actions: [] };
       status.textContent = translate("本地预览，成绩不会提交。");
@@ -186,10 +162,8 @@ export async function initGame() {
       status.textContent = translate("无法连接计时服务，请点击「重开」重试。");
     }
   } finally {
-    if (startingChallenge === request) {
-      startingChallenge = undefined;
-      renderAll();
-    }
+    startingChallenge = false;
+    renderAll();
   }
 }
 
@@ -394,9 +368,9 @@ function renderAll() {
   endBtn.disabled = actionsLocked;
   endBtn.textContent = isEnemyTurn ? translate("对手出牌中...") : translate("结束回合");
 
-  const cfg = currentRun?.proof ? null : getAiConfig();
-  document.getElementById('ai-mode-text').textContent = cfg?.engine === 'llm' && cfg.key ? translate("模型({0})", cfg.model) : translate("对手设置");
-  document.getElementById('btn-restart').disabled = Boolean(startingChallenge);
+  const cfg = getAiConfig();
+  document.getElementById('ai-mode-text').textContent = cfg.engine === 'llm' && cfg.key ? translate("模型({0})", cfg.model) : translate("对手设置");
+  document.getElementById('btn-restart').disabled = startingChallenge;
 }
 
 function checkStageWin() {
@@ -446,8 +420,7 @@ function handleStageCleared(pVotes, pLocked = 0) {
       translate("再来一局"),
       getFinalShareUrl(elapsed)
     );
-    if (currentRun?.proof) currentRun.proof.finish(state.cash);
-    else if (currentRun?.token) void submitCompletedRun(currentRun, state);
+    if (currentRun?.token) void submitCompletedRun(currentRun, state);
     else document.getElementById('end-ranked-status').textContent = translate("本地预览，成绩不会提交。");
   }
 }
@@ -509,10 +482,7 @@ function getGameShareAddress() {
 
 function showEndModal(title, desc, isWin = false, btnLabel = translate("🔄 再来一局"), shareUrl = '') {
   state.gameOver = true;
-  if (!isWin) {
-    stopRunTimer();
-    currentRun?.proof?.cancel(true);
-  }
+  if (!isWin) stopRunTimer();
   SoundFX.playEnd(isWin);
   renderAll();
   document.getElementById('end-title').textContent = title;
@@ -673,8 +643,8 @@ document.getElementById('btn-hero-rally').addEventListener('click', async () => 
 
 document.getElementById('btn-end-turn').addEventListener('click', async () => {
   if (!canTakeAction()) return;
-  const cfg = currentRun.proof ? null : getAiConfig();
-  const modelCards = cfg?.engine === 'llm' && cfg.key ? [] : undefined;
+  const cfg = getAiConfig();
+  const modelCards = cfg.engine === 'llm' && cfg.key ? [] : undefined;
   recordAction('end', modelCards);
   const turnState = state;
   isAnimating = true;
@@ -897,13 +867,7 @@ function openPlayerName() {
   playerNameInput.select();
 }
 
-export function isOnchainPlayMode() {
-  const mode = new URLSearchParams(location.search).get('mode');
-  return mode === 'chain' || (mode !== 'ordinary' && document.documentElement.hasAttribute('data-wallet-game'));
-}
-
-export function continueFirstVisit() {
-  if (isOnchainPlayMode()) return;
+function continueFirstVisit() {
   if (!playerName) openPlayerName();
   else if (!tutorialSeen) openTutorial();
   else if (!currentRun) void initGame();
@@ -947,13 +911,11 @@ const retryRankedButton = document.getElementById('btn-retry-ranked');
 
 function recordAction(type, detail) {
   startRunTimer();
-  const action = detail === undefined ? [type] : [type, detail];
-  currentRun.actions.push(action);
-  currentRun.proof?.append(action);
+  currentRun.actions.push(detail === undefined ? [type] : [type, detail]);
 }
 
-function leaderboardRequest(data, signal = AbortSignal.timeout(12000)) {
-  const options = { cache: 'no-store', signal };
+function leaderboardRequest(data) {
+  const options = { cache: 'no-store', signal: AbortSignal.timeout(12000) };
   if (data) {
     options.method = 'POST';
     options.headers = { 'Content-Type': 'application/json' };
